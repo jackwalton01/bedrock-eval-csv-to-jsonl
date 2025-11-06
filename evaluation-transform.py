@@ -3,18 +3,16 @@ import json
 import argparse
 from pathlib import Path
 
-
-def csv_to_bedrock_jsonl(csv_file, output_file, model_id=None, kb_id=None):
+def csv_to_bedrock_jsonl(csv_file, output_file, model_id=None, kb_id=None, system_prompt=None):
     """
     Convert CSV to JSONL format for AWS Bedrock evaluations.
 
     Expected CSV columns:
-    - prompt: The prompt text
-    - reference_response: The ground truth response
-    - reference_context: The ground truth context/passage
-    - output_text: The actual LLM output
-    - retrieved_passage: The actually retrieved passage (optional)
-    - retrieved_passage_name: Name for the retrieved passage (optional)
+    - prompt: The prompt text (required)
+    - reference_response: The ground truth response (required)
+    - reference_context: Optional context/passage. IMPORTANT: Replaces Knowledge Base access in the evaluation if provided. (optional)
+    - output_text: Provided model/agent output. IMPORTANT: Only include if you are supplying your own inference responses (optional)
+    - retrieved_passage / retrieved_passage_name: (optional)
     - metadata_*: Any columns starting with 'metadata_' (optional)
     """
 
@@ -31,44 +29,51 @@ def csv_to_bedrock_jsonl(csv_file, output_file, model_id=None, kb_id=None):
                     metadata[key.replace("metadata_", "")] = value
 
             # Build the conversation turn structure
+            base_prompt = row.get("prompt", "")
+            if system_prompt:
+                full_prompt = system_prompt.rstrip() + "\n" + base_prompt.lstrip()
+            else:
+                full_prompt = base_prompt
+
             conversation_turn = {
-                "prompt": {"content": [{"text": row.get("prompt", "")}]},
+                "prompt": {"content": [{"text": full_prompt}]},
                 "referenceResponses": [
                     {"content": [{"text": row.get("reference_response", "")}]}
                 ],
-                "referenceContexts": [
-                    {"content": [{"text": row.get("reference_context", "")}]}
-                ],
-                "output": {"text": row.get("output_text", "")},
             }
 
-            # Add optional model identifier
-            if model_id or row.get("model_identifier"):
-                conversation_turn["output"]["modelIdentifier"] = row.get(
-                    "model_identifier", model_id
-                )
+            if row.get("reference_context"):
+                conversation_turn["referenceContexts"] = [
+                    {"content": [{"text": row["reference_context"]}]}
+                ]
 
-            # Add optional knowledge base identifier
-            if kb_id or row.get("knowledge_base_identifier"):
-                conversation_turn["output"]["knowledgeBaseIdentifier"] = row.get(
-                    "knowledge_base_identifier", kb_id
-                )
+            if row.get("output_text"):
+                output_block = {"text": row["output_text"]}
 
-            # Add retrieved passages if provided
-            if row.get("retrieved_passage"):
-                retrieval_result = {"content": {"text": row["retrieved_passage"]}}
+                # Optional model identifier (only meaningful when supplying output_text)
+                if model_id or row.get("model_identifier"):
+                    output_block["modelIdentifier"] = row.get(
+                        "model_identifier", model_id
+                    )
 
-                # Add optional name
-                if row.get("retrieved_passage_name"):
-                    retrieval_result["name"] = row["retrieved_passage_name"]
+                # Optional knowledge base identifier
+                if kb_id or row.get("knowledge_base_identifier"):
+                    output_block["knowledgeBaseIdentifier"] = row.get(
+                        "knowledge_base_identifier", kb_id
+                    )
 
-                # Add metadata if present
-                if metadata:
-                    retrieval_result["metadata"] = metadata
+                # Retrieved passages only make sense when we are supplying an output
+                if row.get("retrieved_passage"):
+                    retrieval_result = {"content": {"text": row["retrieved_passage"]}}
+                    if row.get("retrieved_passage_name"):
+                        retrieval_result["name"] = row["retrieved_passage_name"]
+                    if metadata:
+                        retrieval_result["metadata"] = metadata
+                    output_block["retrievedPassages"] = {
+                        "retrievalResults": [retrieval_result]
+                    }
 
-                conversation_turn["output"]["retrievedPassages"] = {
-                    "retrievalResults": [retrieval_result]
-                }
+                conversation_turn["output"] = output_block
 
             # Wrap in conversationTurns structure
             record = {"conversationTurns": [conversation_turn]}
@@ -135,6 +140,9 @@ def main():
             # With model and KB identifiers
             python script.py input.csv output.jsonl --model-id "claude-3-sonnet" --kb-id "my-kb-001"
             
+            # With a system prompt file
+            python script.py input.csv output.jsonl --system-prompt system_prompt.txt
+            
             # Create a sample CSV file
             python script.py --create-sample
                     """,
@@ -150,6 +158,10 @@ def main():
         help="Default knowledge base identifier (can be overridden by CSV column)",
     )
     parser.add_argument(
+        "--system-prompt",
+        help="Path to a text file containing a system prompt (optional; will be prepended to each prompt)",
+    )
+    parser.add_argument(
         "--create-sample", action="store_true", help="Create a sample CSV file"
     )
 
@@ -159,12 +171,21 @@ def main():
         create_sample_csv()
         return
 
+    system_prompt_text = None
+    if args.system_prompt:
+        sp_path = Path(args.system_prompt)
+        try:
+            system_prompt_text = sp_path.read_text(encoding="utf-8")
+            print(f"[info] Loaded system prompt from {sp_path} ({len(system_prompt_text)} chars)")
+        except Exception as e:
+            print(f"[warn] Failed to read system prompt file '{sp_path}': {e}")
+
     if not args.csv_file or not args.output_file:
         parser.error(
             "csv_file and output_file are required unless --create-sample is used"
         )
 
-    csv_to_bedrock_jsonl(args.csv_file, args.output_file, args.model_id, args.kb_id)
+    csv_to_bedrock_jsonl(args.csv_file, args.output_file, args.model_id, args.kb_id, system_prompt_text)
 
 
 if __name__ == "__main__":
